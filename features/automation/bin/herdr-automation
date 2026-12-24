@@ -1510,22 +1510,42 @@ def cmd_remove(args):
             raise AppError(
                 f"automation has running run(s): {desc}; cancel the run or wait before removing"
             )
-        try:
-            terms = hc_ls_all()
-        except AppError:
-            terms = None
-        if terms:
-            for r in runs:
-                addr = r.get("terminal")
-                if addr and addr in terms:
-                    hc_rm(addr)
         cfg["automations"] = [a for a in cfg["automations"] if a.get("id") != aid]
-        (state.get("automations") or {}).pop(aid, None)
-        shutil.rmtree(os.path.join(RUNS_DIR, aid), ignore_errors=True)
-        shutil.rmtree(os.path.join(LOGS_DIR, aid), ignore_errors=True)
-        save_config(cfg)
-        save_state(state)
-        return {"ok": True, "id": aid}
+        try:
+            save_config(cfg)
+        except OSError as e:
+            raise AppError(f"could not remove automation from configuration: {e}") from e
+
+        warnings = []
+        if aid in state["automations"]:
+            del state["automations"][aid]
+            try:
+                save_state(state)
+            except OSError as e:
+                warnings.append(f"Could not remove scheduler state: {e}")
+
+        addresses = {r["terminal"] for r in runs if r.get("terminal")}
+        if addresses:
+            try:
+                terms = hc_ls_all()
+                for addr in sorted(addresses & terms.keys()):
+                    if not hc_rm(addr):
+                        warnings.append(f"Could not remove terminal {addr}.")
+            except AppError as e:
+                warnings.append(f"Could not check associated terminals: {e}")
+
+        for label, root in (("run history", RUNS_DIR), ("logs", LOGS_DIR)):
+            try:
+                shutil.rmtree(os.path.join(root, aid))
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                warnings.append(f"Could not remove {label}: {e}")
+
+        result = {"ok": True, "id": aid}
+        if warnings:
+            result["warnings"] = warnings
+        return result
 
 
 # ---------------------------------------------------------------- launchd

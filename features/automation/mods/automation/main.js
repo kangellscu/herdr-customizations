@@ -1,6 +1,6 @@
 // Automation: a sidebar list of herdr-automation entries (left sidebar block,
 // props { part: "list" }) and a detail dialog ({ automationId }) with config,
-// Run now / Enable-Disable, and run history with live/saved logs.
+// Run now / Enable-Disable / Delete, and run history with live/saved logs.
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
@@ -11,6 +11,7 @@ import {
   home,
   knownAgents,
   nextCommand,
+  notify,
   openOverlay,
   props,
   readTextFile,
@@ -32,10 +33,10 @@ const STATUS_LABEL = {
   error: "Error",
 };
 
-async function cli(args) {
+async function cli(args, options = {}) {
   let r;
   try {
-    r = await exec(CLI(), [...args, "--json"]);
+    r = await exec(CLI(), [...args, "--json"], options);
   } catch (e) {
     throw new Error(String(e?.message ?? e));
   }
@@ -260,6 +261,7 @@ export default class Automation extends View {
     this.items = null;
     this.error = "";
     this.listLoading = false;
+    this.listRefreshPending = false;
 
     // detail state
     this.show = null;
@@ -267,6 +269,7 @@ export default class Automation extends View {
     this.runs = null;
     this.detailLoading = false;
     this.busy = null;
+    this.confirmingDelete = false;
     this.actionError = "";
     this.actionNote = "";
     this.runOpening = null;
@@ -290,7 +293,10 @@ export default class Automation extends View {
         for (;;) {
           const c = await nextCommand();
           if (this.closed) return;
-          if (c === "refresh" || c === "automation.refresh") this.loadList(cx);
+          if (c === "refresh" || c === "automation.refresh") {
+            if (this.listLoading) this.listRefreshPending = true;
+            else this.loadList(cx);
+          }
         }
       });
     } else if (this.mode === "detail") {
@@ -1277,7 +1283,12 @@ export default class Automation extends View {
       } finally {
         this.listLoading = false;
       }
-      if (!this.closed) cx.notify();
+      if (this.closed) return;
+      cx.notify();
+      if (this.listRefreshPending) {
+        this.listRefreshPending = false;
+        this.loadList(cx);
+      }
     });
   }
 
@@ -1379,8 +1390,38 @@ export default class Automation extends View {
     });
   }
 
+  deleteEntry(cx) {
+    if (!this.confirmingDelete || this.busy || this.runOpening) return;
+    this.busy = "delete";
+    this.actionError = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let result;
+      try {
+        result = await cli(["remove", this.id], { timeout: 600000 });
+      } catch (e) {
+        this.actionError = errText(e);
+      } finally {
+        this.busy = null;
+      }
+      if (!result) {
+        if (!this.closed) cx.notify();
+        return;
+      }
+      run("automation.refresh");
+      if (result.warnings?.length) {
+        notify({
+          title: "Automation deleted with cleanup warnings",
+          body: result.warnings.join("\n"),
+          level: "warning",
+        });
+      }
+      if (!this.closed) this.closeView();
+    });
+  }
+
   openSession(run, cx) {
-    if (this.runOpening) return;
+    if (this.runOpening || this.confirmingDelete) return;
     if (!run.terminal || run.status === "skipped_missed") {
       this.runActionError = { runId: run.runId, text: "No terminal session for this run" };
       cx.notify();
@@ -1460,6 +1501,8 @@ export default class Automation extends View {
 
   actionButton(t, id, label, kind, onClick, disabledOverride) {
     const disabled = disabledOverride ?? Boolean(this.busy);
+    const primary = kind === "primary";
+    const danger = kind === "danger";
     return h_flex()
       .id(id)
       .h(30)
@@ -1468,9 +1511,9 @@ export default class Automation extends View {
       .items_center()
       .rounded(7)
       .border_1()
-      .border_color(kind === "primary" ? t.solid : t.input)
-      .bg(kind === "primary" ? t.solid : t.raised)
-      .text_color(kind === "primary" ? t.solid_foreground : t.foreground)
+      .border_color(primary ? t.solid : danger ? t.blocked : t.input)
+      .bg(primary ? t.solid : t.raised)
+      .text_color(primary ? t.solid_foreground : danger ? t.blocked : t.foreground)
       .text_size(12)
       .font_medium()
       .cursor_pointer()
@@ -1478,6 +1521,30 @@ export default class Automation extends View {
       .when(disabled, (el) => el.opacity(0.5))
       .when(!disabled, (el) => el.on_click((_e, cx) => onClick(cx)))
       .child(label);
+  }
+
+  deleteConfirmation(t, entry) {
+    return v_flex()
+      .gap(7)
+      .child(div().whitespace_normal().child(
+        `Delete “${entry.name}”? The schedule, run history, and saved logs will be permanently deleted. Associated run terminals will be removed.`,
+      ))
+      .child(
+        h_flex()
+          .gap(8)
+          .child(this.actionButton(t, "automation-delete-cancel", "Cancel", "secondary", (cx) => {
+            this.confirmingDelete = false;
+            this.actionError = "";
+            cx.notify();
+          }))
+          .child(this.actionButton(
+            t,
+            "automation-delete-confirm",
+            this.busy === "delete" ? "Deleting…" : "Delete automation",
+            "danger",
+            (cx) => this.deleteEntry(cx),
+          )),
+      );
   }
 
   field(t, label, value, options = {}) {
@@ -1746,8 +1813,8 @@ export default class Automation extends View {
               .bg(t.raised)
               .text_size(10.5)
               .text_color(t.foreground)
-              .when(!run.terminal || run.status === "skipped_missed", (el) => el.opacity(0.4))
-              .when(Boolean(run.terminal) && run.status !== "skipped_missed", (el) =>
+              .when(!run.terminal || run.status === "skipped_missed" || this.confirmingDelete, (el) => el.opacity(0.4))
+              .when(Boolean(run.terminal) && run.status !== "skipped_missed" && !this.confirmingDelete, (el) =>
                 el
                   .cursor_pointer()
                   .hover((s) => s.bg(t.hover))
@@ -1821,7 +1888,8 @@ export default class Automation extends View {
           .text_color(t.muted)
           .cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .on_click(() => this.closeView())
+          .when(this.busy === "delete", (el) => el.opacity(0.5))
+          .when(this.busy !== "delete", (el) => el.on_click(() => this.closeView()))
           .child("Close"),
       );
 
@@ -1887,7 +1955,7 @@ export default class Automation extends View {
         v_flex()
           .flex_none()
           .gap(7)
-          .child(
+          .child(this.confirmingDelete ? this.deleteConfirmation(t, e) :
             h_flex()
               .gap(8)
               .items_center()
@@ -1907,6 +1975,14 @@ export default class Automation extends View {
                   "secondary",
                   (cx) => this.toggleEnabled(cx),
                 ),
+              )
+              .child(
+                this.actionButton(t, "automation-delete", "Delete…", "danger", (cx) => {
+                  this.confirmingDelete = true;
+                  this.actionNote = "";
+                  this.actionError = "";
+                  cx.notify();
+                }, Boolean(this.busy || this.runOpening)),
               )
               .when(Boolean(this.actionNote), (el) =>
                 el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(this.actionNote)),

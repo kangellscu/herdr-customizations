@@ -456,8 +456,9 @@ function layoutGraph(commits, { syntheticLane = null } = {}) {
 export default class Changes extends View {
   init(_props, cx) {
     this.files = []; this.message = ""; this.handle = cx.focus_handle();
-    this.graphEnabled = _props?.git_graph === true;
-    this.sideBySide = _props?.side_by_side_diff === true;
+    const options = props();
+    this.graphEnabled = options?.git_graph === true;
+    this.sideBySide = options?.side_by_side_diff === true;
     this.setLines([]);
     this.input = InputState.new({ placeholder: "Commit message" });
     this.input.on("change", (_e, cx) => {

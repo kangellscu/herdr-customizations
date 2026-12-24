@@ -1,5 +1,13 @@
 # Automation
 
+## 效果预览
+
+![Automation 侧栏显示已暂停的示例任务，右侧是新建任务表单](images/automation.png)
+
+截图中的任务、提示词和路径均为演示数据。
+
+## 应用
+
 将 [面板](mods/automation) 安装至 `<Herdr 配置目录>/mods/automation`，将 [调度工具](bin/herdr-automation) 安装至 `~/.local/bin/herdr-automation` 并保持可执行。参考 [sidebar-block.json](sidebar-block.json) 将 Automation 块加进个人布局的侧栏列表，按本机布局合入。
 
 核对目标机器的 Python 3、`hc` 和 `herdr-app`。调度工具默认通过 PATH 找 Python。Herdr 的进程环境若找不到合适的 Python，可把本机副本的 shebang 改为已验证的解释器路径。面板用 `home()` 找调度工具。调度器数据默认在 `~/.config/herdr-app/automation`，也支持 `HERDR_AUTOMATION_HOME`。如果已有实例，检查 GUI 和调度器的数据目录是否一致，保留原有目录及任何已配置环境。若已有 launchd 正在调用同名本地工具，先把候选工具装到单独的临时路径验证，处理兼容性后再合并更新。

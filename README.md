@@ -2,12 +2,12 @@
 
 这个仓库供各台 Mac 上的 agent 按需应用 Herdr 定制。当前代码来自 Herdr 0.1.21。目标机器可以选择任意组合。
 
-| 定制 ID | 效果 | 应用说明 |
-| --- | --- | --- |
-| `git-graph` | Changes 增加提交图、分支视图、提交详情和文件 diff | [Changes](features/changes/APPLY.md) |
-| `side-by-side-diff` | 工作区与提交详情里的双栏 diff、语法高亮和工作区文件头 | [Changes](features/changes/APPLY.md) |
-| `automation` | Automation 侧栏和本机调度工具 | [Automation](features/automation/APPLY.md) |
-| `files-open` | Files 里通过 Cmd+点击或按钮用默认应用打开本机文件 | [Files](features/files-open/APPLY.md) |
+| 定制 ID | 效果 | 应用说明 | 预览 |
+| --- | --- | --- | --- |
+| `git-graph` | Changes 增加提交图、分支视图、提交详情和文件 diff | [Changes](features/changes/APPLY.md) | [截图](features/changes/images/git-graph.png) |
+| `side-by-side-diff` | 工作区与提交详情里的双栏 diff、语法高亮和工作区文件头 | [Changes](features/changes/APPLY.md) | [截图](features/changes/images/side-by-side-diff.png) |
+| `automation` | Automation 侧栏和本机调度工具 | [Automation](features/automation/APPLY.md) | [截图](features/automation/images/automation.png) |
+| `files-open` | Files 里通过 Cmd+点击或按钮用默认应用打开本机文件 | [Files](features/files-open/APPLY.md) | [截图](features/files-open/images/files-open.png) |
 
 每台机器安装自己的 Herdr 和依赖，保留自己的布局、任务及运行记录。仓库保存 mod 源码和应用说明。
 

@@ -1,5 +1,17 @@
 # Changes 面板
 
+## 效果预览
+
+### Git Graph
+
+![Git Graph 展示分支、合并和所选提交的文件列表](images/git-graph.png)
+
+### 双栏 diff
+
+![左栏显示修改前的代码，右栏显示修改后的代码，并用颜色标记增删](images/side-by-side-diff.png)
+
+## 应用
+
 两个定制共用 [my-changes](mods/my-changes)。将它安装到个人模组目录，并在当前个人布局中找到呈现 Changes 面板的块。通常是终端旁边的面板堆栈。保留其节点 ID、尺寸和原有 props，将模组引用改为安装后的名称。
 
 | 想启用的功能 | 合入 `content.props` 的字段 |

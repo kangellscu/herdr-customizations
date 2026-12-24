@@ -22,3 +22,7 @@
 > 更新这台 Mac 已应用的 Herdr 定制，保留本机现在启用的功能组合，合入上游改动并验证。
 
 `git-graph` 和 `side-by-side-diff` 共用一个模组，各有独立开关。Automation 的功能代码可以单独安装。具体任务、提示词、目录和调度状态都由各台机器管理。
+
+## 许可证
+
+项目采用 [Apache License 2.0](LICENSE)。Herdr 上游来源和改动见 [NOTICE](NOTICE)，随附的 Lucide 和 Feather 图标沿用其各自的 [ISC 和 MIT 许可证](licenses/Lucide-Feather.txt)。

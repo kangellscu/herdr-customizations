@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Based on Herdr App v0.1.21. Modified for the Git Graph view and selectable diff styles.
+// See LICENSE and NOTICE.
+
 import { View, div, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, v_resizable, resizable_panel } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "herdr";

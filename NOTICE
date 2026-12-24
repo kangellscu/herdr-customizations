@@ -1,0 +1,16 @@
+Herdr Customizations
+
+The my-changes and my-files mods include code and assets from Herdr App
+v0.1.21, licensed under the Apache License, Version 2.0.
+
+Upstream source:
+https://github.com/herdrdev/herdr-app/tree/4e6c8b3b3a146925aeae9069d4c06d328c2c44a1/defaults/mods
+
+The main.js and mod.json files in both mods were modified for this project.
+my-changes adds a Git Graph and selectable diff styles. my-files adds
+controls to open local files with the default application.
+
+The my-files mod includes Lucide icons (ISC), including the Feather-derived
+chevron-down and chevron-right icons (MIT). The corresponding copyright
+and license texts from Herdr App's third-party notices are reproduced in
+licenses/Lucide-Feather.txt.

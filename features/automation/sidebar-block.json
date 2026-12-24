@@ -1,0 +1,14 @@
+{
+  "id": "automation",
+  "type": "block",
+  "content": {
+    "mod": "automation",
+    "props": {
+      "part": "list"
+    }
+  },
+  "size": {
+    "weight": 1
+  },
+  "min": 90
+}

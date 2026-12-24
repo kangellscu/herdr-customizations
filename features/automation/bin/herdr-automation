@@ -1,0 +1,1667 @@
+#!/usr/bin/env python3
+"""Herdr-native automations: scheduler CLI + launchd tick.
+
+Data lives in ~/.config/herdr-app/automation (override with HERDR_AUTOMATION_HOME).
+Each run is a herdr-core terminal started with `hc run --bg`, labelled
+herdr.automation=<automationId> and herdr.automation.run=<runId>.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+
+HOME = os.path.expanduser("~")
+DATA = os.path.abspath(
+    os.environ.get("HERDR_AUTOMATION_HOME") or os.path.join(HOME, ".config/herdr-app/automation")
+)
+CONFIG_FILE = os.path.join(DATA, "automations.json")
+STATE_FILE = os.path.join(DATA, "state.json")
+RUNS_DIR = os.path.join(DATA, "runs")
+LOGS_DIR = os.path.join(DATA, "logs")
+LOCK_FILE = os.path.join(DATA, ".lock")
+LAUNCHD_LABEL = "local.herdr-automation"
+PLIST_PATH = os.path.expanduser(f"~/Library/LaunchAgents/{LAUNCHD_LABEL}.plist")
+LOG_LINES = 500
+MAX_RUNS = int(os.environ.get("HERDR_AUTOMATION_KEEP") or 100)
+SPACE_NAME = "Automation"
+SPACE_FILE = os.path.join(DATA, "space.json")
+SPACE_INTEGRATION = ("HERDR_AUTOMATION_HOME" not in os.environ) or (
+    os.environ.get("HERDR_AUTOMATION_SPACE") == "1"
+)
+DEFAULT_COMMAND = ["pi", "-p", "{prompt}"]
+THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+PI_THINKING_LEVELS = THINKING_LEVELS
+CODEX_THINKING_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+STATUSES = {
+    "running", "completed", "failed", "timeout", "cancelled", "skipped_missed", "error",
+}
+
+
+class AppError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- basics
+
+
+def hc_bin():
+    return (
+        os.environ.get("HERDR_HC_BIN")
+        or shutil.which("hc")
+        or os.path.join(HOME, ".local/bin/hc")
+    )
+
+
+def run_cmd(argv, timeout=20, cwd=None):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    except FileNotFoundError as e:
+        raise AppError(f"cannot start {argv[0]}: {e}")
+    except subprocess.TimeoutExpired:
+        raise AppError(f"{os.path.basename(argv[0])} timed out after {timeout}s")
+
+
+def ensure_data():
+    os.makedirs(DATA, exist_ok=True)
+
+
+def iso_ms(ms):
+    if ms is None:
+        return None
+    return (
+        datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def parse_iso(value):
+    if not value:
+        return None
+    try:
+        return (
+            datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp() * 1000.0
+        )
+    except Exception:
+        return None
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def read_json(path, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        raise AppError(f"invalid {os.path.basename(path)}: {e}")
+
+
+def write_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}-{int(time.time() * 1000)}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_config():
+    data = read_json(CONFIG_FILE, {"version": 1, "automations": []})
+    if not isinstance(data, dict) or not isinstance(data.get("automations"), list):
+        raise AppError("invalid automations.json: expected {version, automations: [...]}")
+    return data
+
+
+def save_config(cfg):
+    write_json(CONFIG_FILE, cfg)
+
+
+def load_state():
+    data = read_json(STATE_FILE, {"automations": {}})
+    if not isinstance(data, dict) or not isinstance(data.get("automations"), dict):
+        raise AppError("invalid state.json: expected {automations: {id: {nextRunAt}}}")
+    return data
+
+
+def save_state(state):
+    write_json(STATE_FILE, state)
+
+
+class Lock:
+    def __init__(self, blocking=True):
+        self.blocking = blocking
+        self.fh = None
+
+    def __enter__(self):
+        ensure_data()
+        self.fh = open(LOCK_FILE, "a+")
+        flags = fcntl.LOCK_EX
+        if not self.blocking:
+            flags |= fcntl.LOCK_NB
+        try:
+            fcntl.flock(self.fh.fileno(), flags)
+        except BlockingIOError:
+            self.fh.close()
+            self.fh = None
+            return False
+        return True
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.fh is not None:
+            try:
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self.fh.close()
+                self.fh = None
+        return False
+
+
+# ---------------------------------------------------------------- runs storage
+
+
+def run_path(aid, rid):
+    return os.path.join(RUNS_DIR, aid, f"{rid}.json")
+
+
+def log_path(aid, rid):
+    return os.path.join(LOGS_DIR, aid, f"{rid}.log")
+
+
+def save_run(rec):
+    write_json(run_path(rec["automationId"], rec["runId"]), rec)
+
+
+def load_runs(aid):
+    folder = os.path.join(RUNS_DIR, aid)
+    runs = []
+    if not os.path.isdir(folder):
+        return runs
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return runs
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                obj = json.load(f)
+            if isinstance(obj, dict) and obj.get("runId"):
+                runs.append(obj)
+        except Exception:
+            continue
+    return runs
+
+
+def run_sort_key(run):
+    return (
+        parse_iso(run.get("createdAt"))
+        or parse_iso(run.get("startedAt"))
+        or parse_iso(run.get("scheduledFor"))
+        or 0
+    )
+
+
+def save_log(aid, rid, text):
+    path = log_path(aid, rid)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8", errors="replace") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def read_log_tail(aid, rid, tail_lines, max_bytes=65536):
+    path = log_path(aid, rid)
+    if not os.path.exists(path):
+        return "", False
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+            data = f.read()
+        truncated = size > max_bytes
+        text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        if tail_lines > 0 and len(lines) > tail_lines:
+            lines = lines[-tail_lines:]
+            truncated = True
+        return "\n".join(lines), truncated
+    except OSError:
+        return "", False
+
+
+# ---------------------------------------------------------------- hc helpers
+
+
+def hc_ls_all():
+    r = run_cmd([hc_bin(), "ls", "--all", "--json"], 15)
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout or "hc ls failed").strip()
+        raise AppError(f"hc ls failed: {msg[:400]}")
+    try:
+        data = json.loads(r.stdout)
+    except Exception as e:
+        raise AppError(f"hc ls returned invalid JSON: {e}")
+    terms = data.get("terminals") if isinstance(data, dict) else data
+    if not isinstance(terms, list):
+        raise AppError("hc ls returned no terminals list")
+    out = {}
+    for t in terms:
+        if isinstance(t, dict) and t.get("address"):
+            out[t["address"]] = t
+    return out
+
+
+def hc_read(addr, lines):
+    if not addr:
+        raise AppError("run has no terminal address")
+    r = run_cmd([hc_bin(), "read", addr, "--lines", str(lines)], 15)
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout or "hc read failed").strip()
+        raise AppError(f"hc read failed: {msg[:400]}")
+    return r.stdout
+
+
+def hc_try_read(addr, lines=LOG_LINES):
+    try:
+        return hc_read(addr, lines)
+    except AppError:
+        return None
+
+
+def hc_kill(addr):
+    if not addr:
+        raise AppError("run has no terminal address")
+    r = run_cmd([hc_bin(), "kill", addr], 15)
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout or "hc kill failed").strip()
+        raise AppError(f"hc kill failed: {msg[:400]}")
+
+
+def hc_rm(addr):
+    try:
+        r = run_cmd([hc_bin(), "rm", addr], 15)
+        return r.returncode == 0
+    except AppError:
+        return False
+
+
+def herdr_app_bin():
+    return (
+        os.environ.get("HERDR_APP_BIN")
+        or shutil.which("herdr-app")
+        or os.path.join(HOME, ".local/bin/herdr-app")
+    )
+
+
+def herdr_app_ls():
+    r = run_cmd([herdr_app_bin(), "ls"], 5)
+    if r.returncode != 0:
+        raise AppError((r.stderr or r.stdout or "herdr-app ls failed").strip()[:300])
+    data = json.loads(r.stdout)
+    spaces = data.get("spaces") if isinstance(data, dict) else None
+    if not isinstance(spaces, list):
+        raise AppError("herdr-app ls returned no spaces list")
+    return spaces
+
+
+def herdr_app_do(args):
+    try:
+        r = run_cmd([herdr_app_bin(), "do", *args], 5)
+    except AppError as e:
+        return {"error": str(e)}
+    if r.returncode != 0:
+        return {"error": (r.stderr or r.stdout or "herdr-app do failed").strip()[:300]}
+    try:
+        return json.loads(r.stdout)
+    except Exception:
+        return {}
+
+
+def new_space_id():
+    return "sp" + uuid.uuid4().hex
+
+
+def new_tab_id():
+    return "tb" + uuid.uuid4().hex
+
+
+def ensure_automation_space():
+    """Return the id of the shared Automation space, creating it on first use."""
+    if not SPACE_INTEGRATION:
+        return None
+    ui = read_json(SPACE_FILE, {})
+    sid = ui.get("spaceId") if isinstance(ui, dict) else None
+    spaces = None
+    try:
+        spaces = herdr_app_ls()
+    except AppError:
+        spaces = None
+    if spaces is None:
+        if not sid:
+            sid = new_space_id()
+            write_json(SPACE_FILE, {"spaceId": sid, "name": SPACE_NAME})
+        return sid
+    by_id = {sp.get("id"): sp for sp in spaces if isinstance(sp, dict) and sp.get("id")}
+    if sid and sid in by_id:
+        if by_id[sid].get("name") != SPACE_NAME:
+            herdr_app_do(["space.rename", "--id", sid, "--name", SPACE_NAME])
+        return sid
+    for sp in spaces:
+        if isinstance(sp, dict) and sp.get("name") == SPACE_NAME and not sp.get("machine"):
+            sid = sp["id"]
+            write_json(SPACE_FILE, {"spaceId": sid, "name": SPACE_NAME})
+            return sid
+    res = herdr_app_do(
+        [
+            "space.new",
+            "--name",
+            SPACE_NAME,
+            "--tab",
+            SPACE_NAME,
+            "--folder",
+            HOME,
+            "--focus",
+            "false",
+        ]
+    )
+    if isinstance(res, dict) and res.get("space"):
+        sid = res["space"]
+    elif not sid:
+        sid = new_space_id()
+    write_json(SPACE_FILE, {"spaceId": sid, "name": SPACE_NAME})
+    return sid
+
+
+def run_tab_name(entry, run_id):
+    name = (entry.get("name") or "Automation").strip() or "Automation"
+    return f"{name} · {run_id[:6]}"
+
+
+def rename_run_tab(entry, run):
+    tab_id = run.get("tabId")
+    if not tab_id or not SPACE_INTEGRATION:
+        return False
+    res = herdr_app_do(["tab.rename", "--id", tab_id, "--name", run_tab_name(entry, run["runId"])])
+    if res is not None and not (isinstance(res, dict) and res.get("error")):
+        run["tabRenamed"] = True
+        return True
+    return False
+
+
+# ---------------------------------------------------------------- schedule
+
+
+CRON_FIELDS = [
+    ("minute", 0, 59),
+    ("hour", 0, 23),
+    ("dom", 1, 31),
+    ("month", 1, 12),
+    ("dow", 0, 7),
+]
+
+
+def parse_cron_expr(expr):
+    parts = str(expr or "").split()
+    if len(parts) != 5:
+        raise AppError("cron schedule needs 5 fields: minute hour day-of-month month day-of-week")
+    parsed = {}
+    for idx, (name, lo, hi) in enumerate(CRON_FIELDS):
+        part = parts[idx]
+        values = set()
+        for token in part.split(","):
+            token = token.strip()
+            if not token:
+                raise AppError(f"bad cron {name} field: {part!r}")
+            step = 1
+            if "/" in token:
+                base, step_text = token.split("/", 1)
+                try:
+                    step = int(step_text)
+                except ValueError:
+                    raise AppError(f"bad cron step in {name} field: {token!r}")
+                if step < 1:
+                    raise AppError(f"cron step must be >= 1 in {name} field")
+            else:
+                base = token
+            try:
+                if base == "*":
+                    start, end = lo, hi
+                elif "-" in base:
+                    a, b = base.split("-", 1)
+                    start, end = int(a), int(b)
+                else:
+                    start = end = int(base)
+            except ValueError:
+                raise AppError(f"bad cron {name} field: {token!r}")
+            if start < lo or end > hi or start > end:
+                raise AppError(f"cron {name} out of range {lo}-{hi}: {token!r}")
+            for v in range(start, end + 1, step):
+                if idx == 4 and v == 7:
+                    v = 0
+                values.add(v)
+        if not values:
+            raise AppError(f"cron {name} field selects nothing: {part!r}")
+        parsed[name] = sorted(values)
+        parsed[name + "_raw"] = part
+    return parsed
+
+
+def parse_schedule(text):
+    text = (text or "").strip()
+    if not text:
+        raise AppError("schedule must be a 5-field cron expression, e.g. '*/30 * * * *'")
+    if len(text.split()) == 5 and not text.startswith(("interval:", "days:")):
+        parse_cron_expr(text)
+        return {"type": "cron", "expr": " ".join(text.split())}
+    # Legacy formats kept for existing entries.
+    if text.startswith("interval:"):
+        try:
+            minutes = int(text.split(":", 1)[1])
+        except ValueError:
+            raise AppError("interval schedule needs minutes, e.g. interval:60")
+        if minutes < 1:
+            raise AppError("interval minutes must be >= 1")
+        return {"type": "interval", "minutes": minutes}
+    if text.startswith("days:"):
+        spec = text.split(":", 1)[1]
+        if "@" not in spec:
+            raise AppError("days schedule looks like days:1,2,3,4,5@09:00")
+        dpart, tpart = spec.split("@", 1)
+        try:
+            days = sorted({int(x) for x in dpart.split(",") if x.strip() != ""})
+        except ValueError:
+            raise AppError("days must be numbers 1..7 (1=Mon)")
+        if not days or any(d < 1 or d > 7 for d in days):
+            raise AppError("days must be numbers 1..7 (1=Mon)")
+        m = re.match(r"^(\d{1,2}):(\d{2})$", tpart.strip())
+        if not m:
+            raise AppError("time must be HH:MM")
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if hh > 23 or mm > 59:
+            raise AppError("time must be HH:MM (00:00-23:59)")
+        return {"type": "days", "days": days, "time": f"{hh:02d}:{mm:02d}"}
+    raise AppError(
+        "schedule must be a 5-field cron expression (minute hour day-of-month month day-of-week), e.g. '*/30 * * * *' or '0 9 * * 1-5'"
+    )
+
+
+def schedule_text(schedule):
+    if not isinstance(schedule, dict):
+        return "—"
+    if schedule.get("type") == "cron":
+        return str(schedule.get("expr") or "—")
+    if schedule.get("type") == "interval":
+        minutes = int(schedule.get("minutes", 0))
+        if minutes >= 60 and minutes % 60 == 0:
+            hours = minutes // 60
+            return f"Every {hours}h"
+        return f"Every {minutes} min"
+    if schedule.get("type") == "days":
+        days = schedule.get("days") or []
+        label = "Days " + ",".join(str(d) for d in days)
+        if days == [1, 2, 3, 4, 5, 6, 7]:
+            label = "Daily"
+        elif days == [1, 2, 3, 4, 5]:
+            label = "Weekdays"
+        elif days == [6, 7]:
+            label = "Weekends"
+        elif len(days) == 1:
+            names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+            label = names[days[0] - 1]
+        return f"{label} at {schedule.get('time', '00:00')}"
+    return "—"
+
+
+def next_occurrence(schedule, after_ms, now):
+    """Earliest slot strictly after both after_ms and now (local time)."""
+    if schedule.get("type") == "cron":
+        parsed = parse_cron_expr(schedule.get("expr"))
+        mins = parsed["minute"]
+        hours = parsed["hour"]
+        doms = parsed["dom"]
+        months = parsed["month"]
+        dows = parsed["dow"]
+        dom_restricted = parsed["dom_raw"] != "*"
+        dow_restricted = parsed["dow_raw"] != "*"
+        start_ms = max(after_ms, now)
+        dt = datetime.fromtimestamp(start_ms / 1000.0).replace(second=0, microsecond=0)
+        dt = dt + timedelta(minutes=1)
+        limit = dt + timedelta(days=366 * 8)
+        while dt < limit:
+            if dt.month not in months:
+                if dt.month == 12:
+                    dt = datetime(dt.year + 1, 1, 1)
+                else:
+                    dt = datetime(dt.year, dt.month + 1, 1)
+                continue
+            cron_dow = (dt.weekday() + 1) % 7  # cron: 0 = Sunday
+            if dom_restricted and dow_restricted:
+                day_ok = (dt.day in doms) or (cron_dow in dows)
+            elif dom_restricted:
+                day_ok = dt.day in doms
+            elif dow_restricted:
+                day_ok = cron_dow in dows
+            else:
+                day_ok = True
+            if not day_ok:
+                dt = (dt + timedelta(days=1)).replace(hour=0, minute=0)
+                continue
+            if dt.hour not in hours:
+                dt = (dt + timedelta(hours=1)).replace(minute=0)
+                continue
+            next_min = next((m for m in mins if m >= dt.minute), None)
+            if next_min is None:
+                dt = (dt + timedelta(hours=1)).replace(minute=0)
+                continue
+            cand = dt.replace(minute=next_min, second=0, microsecond=0)
+            ts = int(time.mktime(cand.timetuple()) * 1000)
+            if ts > start_ms:
+                return ts
+            dt = cand + timedelta(minutes=1)
+        raise AppError(f"cron expression has no run in the next 8 years: {schedule.get('expr')}")
+    if schedule.get("type") == "interval":
+        step = int(schedule["minutes"]) * 60000
+        delta = max(0, now - after_ms)
+        k = delta // step + 1
+        return int(after_ms + k * step)
+    if schedule.get("type") == "days":
+        days = set(int(d) for d in schedule.get("days", []))
+        hh, mm = (int(x) for x in schedule.get("time", "00:00").split(":"))
+        after_dt = datetime.fromtimestamp(after_ms / 1000.0)
+        start_date = after_dt.date() - timedelta(days=1)
+        for i in range(0, 16):
+            d = start_date + timedelta(days=i)
+            if d.isoweekday() not in days:
+                continue
+            naive = datetime(d.year, d.month, d.day, hh, mm)
+            ts = int(time.mktime(naive.timetuple()) * 1000)
+            if ts > after_ms and ts > now:
+                return ts
+        return int(now + 24 * 3600 * 1000)
+    raise AppError(f"unknown schedule type: {schedule.get('type')!r}")
+
+
+# ---------------------------------------------------------------- entry helpers
+
+
+def agent_kind(agent):
+    base = os.path.basename(str(agent or "pi").strip())
+    if base in ("pi", "codex", "opencode"):
+        return base
+    return base or "pi"
+
+
+def pi_session_id(run_id):
+    return f"herdr-{run_id}"
+
+
+def session_title(entry, run_id):
+    name = (entry.get("name") or "Automation").strip() or "Automation"
+    return f"Herdr automation: {name} ({run_id[:8]})"
+
+
+def discover_pi_session(entry, run):
+    start = parse_iso(run.get("startedAt")) or 0
+    cwd = os.path.realpath(run.get("cwd") or entry.get("cwd") or HOME)
+    root = os.path.expanduser("~/.pi/agent/sessions")
+    if not os.path.isdir(root):
+        return None
+    best = None
+    for dirpath, _dirs, files in os.walk(root):
+        for fn in files:
+            if not fn.endswith(".jsonl"):
+                continue
+            path = os.path.join(dirpath, fn)
+            try:
+                mtime = os.path.getmtime(path) * 1000
+                if mtime < start - 10000:
+                    continue
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    first = json.loads(f.readline(40000))
+            except Exception:
+                continue
+            if not isinstance(first, dict) or first.get("type") != "session":
+                continue
+            sid = first.get("id")
+            scwd = first.get("cwd")
+            if not sid or not scwd or os.path.realpath(scwd) != cwd:
+                continue
+            ts = parse_iso(first.get("timestamp")) or mtime
+            if ts < start - 5000:
+                continue
+            diff = abs(ts - start)
+            if best is None or diff < best[0]:
+                best = (diff, sid)
+    return best[1] if best else None
+
+
+def discover_opencode_session(entry, run):
+    title = run.get("sessionTitle")
+    if not title:
+        return None
+    try:
+        r = run_cmd(
+            [
+                "/bin/zsh",
+                "-lc",
+                'source "$HOME/.zshrc" >/dev/null 2>&1 || true; exec "$@"',
+                "zsh",
+                "opencode",
+                "session",
+                "list",
+                "--format",
+                "json",
+                "--max-count",
+                "200",
+            ],
+            timeout=20,
+            cwd=run.get("cwd") or entry.get("cwd") or HOME,
+        )
+    except AppError:
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        items = json.loads(r.stdout)
+    except Exception:
+        return None
+    if isinstance(items, list):
+        for it in items:
+            if isinstance(it, dict) and it.get("title") == title and it.get("id"):
+                return it["id"]
+    return None
+
+
+def discover_codex_session(entry, run):
+    start = parse_iso(run.get("startedAt")) or 0
+    cwd = os.path.realpath(run.get("cwd") or entry.get("cwd") or HOME)
+    root = os.path.expanduser("~/.codex/sessions")
+    if not os.path.isdir(root):
+        return None
+    best = None
+    for dirpath, _dirs, files in os.walk(root):
+        for fn in files:
+            if not fn.endswith(".jsonl"):
+                continue
+            path = os.path.join(dirpath, fn)
+            try:
+                mtime = os.path.getmtime(path) * 1000
+                if mtime < start - 10000:
+                    continue
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    first = json.loads(f.readline(40000))
+            except Exception:
+                continue
+            if not isinstance(first, dict) or first.get("type") != "session_meta":
+                continue
+            payload = first.get("payload") or {}
+            sid = payload.get("session_id") or payload.get("id")
+            if not sid:
+                continue
+            scwd = payload.get("cwd")
+            if not scwd or os.path.realpath(scwd) != cwd:
+                continue
+            ts = parse_iso(payload.get("timestamp") or first.get("timestamp")) or mtime
+            if ts < start - 5000:
+                continue
+            diff = abs(ts - start)
+            if best is None or diff < best[0]:
+                best = (diff, sid)
+    return best[1] if best else None
+
+
+def ensure_agent_session(entry, run):
+    sid = run.get("agentSessionId")
+    if sid:
+        return sid
+    if entry.get("command"):
+        return None
+    kind = agent_kind(run.get("agent") or entry.get("agent") or "pi")
+    if kind == "pi":
+        sid = discover_pi_session(entry, run)
+    elif kind == "opencode":
+        sid = discover_opencode_session(entry, run)
+    elif kind == "codex":
+        sid = discover_codex_session(entry, run)
+    else:
+        sid = None
+    if sid:
+        run["agentSessionId"] = sid
+    return sid
+
+
+def resolve_command(entry, run_id=None):
+    prompt = entry.get("prompt", "")
+    override = entry.get("command")
+    if override:
+        used = False
+        out = []
+        for part in override:
+            if "{prompt}" in part:
+                used = True
+                out.append(part.replace("{prompt}", prompt))
+            else:
+                out.append(part)
+        if not used:
+            out.append(prompt)
+        return out
+    agent = entry.get("agent") or "pi"
+    provider = entry.get("provider") or ""
+    model = entry.get("model") or ""
+    thinking = entry.get("thinking") or ""
+    if agent == "pi":
+        argv = ["pi"]
+        if provider:
+            argv += ["--provider", provider]
+        if model:
+            argv += ["--model", model]
+        if thinking:
+            argv += ["--thinking", thinking]
+        if run_id:
+            argv += ["--session-id", pi_session_id(run_id)]
+        argv += ["-p", "{prompt}"]
+    elif agent == "codex":
+        argv = ["codex", "exec"]
+        if model:
+            argv += ["--model", model]
+        if thinking:
+            argv += ["-c", f"model_reasoning_effort={thinking}"]
+        argv += ["{prompt}"]
+    elif agent == "opencode":
+        argv = ["opencode", "run"]
+        if run_id:
+            argv += ["--title", session_title(entry, run_id)]
+        if model:
+            argv += ["--model", f"{provider}/{model}" if provider else model]
+        argv += ["{prompt}"]
+    else:
+        argv = [agent]
+        if model:
+            argv += ["--model", f"{provider}/{model}" if provider else model]
+        argv += ["{prompt}"]
+    return [part.replace("{prompt}", prompt) for part in argv]
+
+
+def validate_agent_fields(entry):
+    agent = entry.get("agent") or "pi"
+    provider = entry.get("provider")
+    model = entry.get("model")
+    thinking = entry.get("thinking")
+    if agent == "pi":
+        if provider and not model:
+            raise AppError("--provider requires --model")
+        if thinking and thinking not in PI_THINKING_LEVELS:
+            raise AppError(f"thinking for pi must be one of: {', '.join(PI_THINKING_LEVELS)}")
+    elif agent == "codex":
+        if provider:
+            raise AppError("--provider is not supported for agent codex; use --model")
+        if thinking and thinking not in CODEX_THINKING_LEVELS:
+            raise AppError(f"thinking for codex must be one of: {', '.join(CODEX_THINKING_LEVELS)}")
+    elif agent == "opencode":
+        if provider and not model:
+            raise AppError("--provider requires --model")
+        if thinking:
+            raise AppError("thinking is not supported for agent opencode; use --command if needed")
+    else:
+        if provider and not model:
+            raise AppError("--provider requires --model")
+        if thinking:
+            raise AppError("thinking is only supported for pi and codex; use --command for other agents")
+
+
+def normalize_structured(entry, args):
+    """Apply --agent/--provider/--model/--thinking to entry (None keeps, '' clears)."""
+    provided = {
+        key: getattr(args, key, None)
+        for key in ("agent", "provider", "model", "thinking")
+    }
+    if all(v is None for v in provided.values()):
+        return False
+    if args.command is not None:
+        raise AppError("use either --command or --agent/--provider/--model/--thinking, not both")
+    entry.pop("command", None)
+    if provided["agent"] is not None:
+        agent = provided["agent"].strip()
+        entry["agent"] = agent or "pi"
+    else:
+        entry.setdefault("agent", "pi")
+    for key in ("provider", "model", "thinking"):
+        if provided[key] is not None:
+            val = provided[key].strip()
+            entry[key] = val or None
+        else:
+            entry.setdefault(key, None)
+    validate_agent_fields(entry)
+    return True
+
+
+def normalize_cwd(value):
+    if value is None:
+        return HOME
+    value = os.path.expanduser(str(value))
+    if not os.path.isabs(value):
+        raise AppError("working folder must be an absolute path or start with ~")
+    return os.path.normpath(value)
+
+
+def validate_working_folder(raw):
+    if raw is None or not str(raw).strip():
+        raise AppError("working folder is required")
+    path = normalize_cwd(raw)
+    if not os.path.exists(path):
+        raise AppError(f"working folder does not exist: {path}")
+    if not os.path.isdir(path):
+        raise AppError(f"working folder is not a directory: {path}")
+    if not os.access(path, os.R_OK | os.X_OK):
+        raise AppError(f"working folder is not accessible (permission denied): {path}")
+    return path
+
+
+def parse_command_arg(text):
+    if text is None:
+        return list(DEFAULT_COMMAND)
+    try:
+        data = json.loads(text)
+    except Exception as e:
+        raise AppError(f"--command must be a JSON array of strings: {e}")
+    if not isinstance(data, list) or not data or not all(isinstance(x, str) for x in data):
+        raise AppError("--command must be a non-empty JSON array of strings")
+    return data
+
+
+def find_entry(cfg, aid):
+    for entry in cfg["automations"]:
+        if entry.get("id") == aid:
+            return entry
+    raise AppError(f"unknown automation: {aid}")
+
+
+def make_run(entry, trigger, scheduled_for, now, status="running"):
+    rid = uuid.uuid4().hex
+    rec = {
+        "runId": rid,
+        "automationId": entry["id"],
+        "trigger": trigger,
+        "scheduledFor": iso_ms(scheduled_for if scheduled_for is not None else now),
+        "createdAt": iso_ms(now),
+        "startedAt": iso_ms(now),
+        "endedAt": None,
+        "status": status,
+        "exitCode": None,
+        "durationMs": None,
+        "terminal": None,
+        "command": resolve_command(entry, rid),
+        "cwd": entry.get("cwd"),
+        "error": None,
+        "agent": entry.get("agent") or "pi",
+    }
+    if not entry.get("command"):
+        kind = agent_kind(entry.get("agent") or "pi")
+        if kind == "pi":
+            rec["agentSessionId"] = pi_session_id(rid)
+        elif kind == "opencode":
+            rec["sessionTitle"] = session_title(entry, rid)
+    return rec
+
+
+def start_run(entry, trigger, scheduled_for, now):
+    rec = make_run(entry, trigger, scheduled_for, now)
+    cwd = entry.get("cwd") or HOME
+    if not os.path.isdir(cwd):
+        rec.update(
+            status="error",
+            endedAt=iso_ms(now),
+            durationMs=0,
+            error=f"working folder does not exist: {cwd}",
+        )
+        save_run(rec)
+        return rec
+    labels = [
+        "--label",
+        f"herdr.automation={entry['id']}",
+        "--label",
+        f"herdr.automation.run={rec['runId']}",
+    ]
+    argv = rec["command"]
+    wrapped = ["/bin/zsh", "-lc", 'exec "$@"', "zsh", *argv]
+    try:
+        r = run_cmd(
+            [
+                hc_bin(),
+                "run",
+                "--bg",
+                "--json",
+                "--no-parent",
+                "--no-notify",
+                "--cwd",
+                cwd,
+                *labels,
+                "--",
+                *wrapped,
+            ],
+            20,
+        )
+        if r.returncode != 0:
+            msg = (r.stderr or r.stdout or "hc run failed").strip()
+            raise AppError(f"hc run failed: {msg[:500]}")
+        try:
+            data = json.loads(r.stdout)
+            addr = data.get("address")
+        except Exception as e:
+            raise AppError(f"hc run returned invalid JSON: {e}")
+        if not addr:
+            raise AppError("hc run returned no terminal address")
+        rec["terminal"] = addr
+        rec["status"] = "running"
+    except AppError as e:
+        rec.update(
+            status="error",
+            endedAt=iso_ms(now),
+            durationMs=0,
+            error=str(e),
+        )
+    save_run(rec)
+    return rec
+
+
+def skipped_record(entry, scheduled_for, now, grace_ms):
+    rec = make_run(entry, "scheduled", scheduled_for, now, status="skipped_missed")
+    rec["startedAt"] = None
+    rec["endedAt"] = iso_ms(now)
+    rec["durationMs"] = 0
+    rec["error"] = (
+        f"missed: scheduled for {iso_ms(scheduled_for)}, skipped after {int(grace_ms // 1000)}s grace"
+    )
+    save_run(rec)
+    return rec
+
+
+def reconcile_run(entry, run, terms, now):
+    """Reconcile one running run; returns True if record changed."""
+    if run.get("status") != "running":
+        return False
+    if not run.get("agentSessionId"):
+        had = run.get("agentSessionId")
+        if ensure_agent_session(entry, run) and not had:
+            save_run(run)
+    aid = run["automationId"]
+    rid = run["runId"]
+    addr = run.get("terminal")
+    started = parse_iso(run.get("startedAt")) or now
+    if terms is None:
+        return False
+    term = terms.get(addr) if addr else None
+    if term is not None and term.get("state") == "finished":
+        reason = term.get("reason")
+        code = term.get("exit_code")
+        sig = term.get("signal")
+        if reason == "exited" and code == 0:
+            status = "completed"
+            error = None
+        else:
+            status = "failed"
+            if reason == "killed":
+                error = f"killed (signal {sig})" if sig else "killed"
+            elif reason == "exited":
+                error = f"exited with code {code}"
+            else:
+                error = f"{reason or 'ended'} (exit code {code})"
+        ended = now
+        text = hc_try_read(addr, LOG_LINES)
+        if text is not None:
+            save_log(aid, rid, text)
+        ensure_agent_session(entry, run)
+        run.update(
+            status=status,
+            exitCode=code if isinstance(code, int) else None,
+            endedAt=iso_ms(ended),
+            durationMs=max(0, ended - started),
+            error=error,
+        )
+        save_run(run)
+        return True
+    if addr and addr not in terms:
+        run.update(
+            status="failed",
+            endedAt=iso_ms(now),
+            durationMs=max(0, now - started),
+            exitCode=None,
+            error="terminal lost (not found in hc ls --all)",
+        )
+        save_run(run)
+        return True
+    timeout_ms = int(entry.get("timeoutSeconds") or 1800) * 1000
+    if now - started > timeout_ms:
+        killed_err = None
+        if addr and term is not None:
+            try:
+                hc_kill(addr)
+            except AppError as e:
+                killed_err = str(e)
+        # Give a killed terminal a moment to settle; read whatever is there.
+        text = hc_try_read(addr, LOG_LINES)
+        if text is not None:
+            save_log(aid, rid, text)
+        error = f"timed out after {entry.get('timeoutSeconds')}s"
+        if killed_err:
+            error += f" ({killed_err})"
+        ensure_agent_session(entry, run)
+        run.update(
+            status="timeout",
+            endedAt=iso_ms(now),
+            durationMs=max(0, now - started),
+            exitCode=None,
+            error=error,
+        )
+        save_run(run)
+        return True
+    return False
+
+
+def prune_runs(aid, terms):
+    runs = load_runs(aid)
+    runs.sort(key=run_sort_key, reverse=True)
+    for old in runs[MAX_RUNS:]:
+        rid = old.get("runId")
+        if not rid:
+            continue
+        try:
+            os.remove(run_path(aid, rid))
+        except OSError:
+            pass
+        try:
+            os.remove(log_path(aid, rid))
+        except OSError:
+            pass
+        addr = old.get("terminal")
+        if addr and terms and addr in terms:
+            hc_rm(addr)
+
+
+# ---------------------------------------------------------------- tick
+
+
+def tick():
+    with Lock(blocking=False) as got:
+        if not got:
+            return
+        cfg = load_config()
+        state = load_state()
+        now = now_ms()
+        if cfg["automations"] and SPACE_INTEGRATION:
+            ensure_automation_space()
+        try:
+            terms = hc_ls_all()
+        except AppError:
+            terms = None
+        st_auto = state.setdefault("automations", {})
+        state_changed = False
+        for entry in cfg["automations"]:
+            aid = entry["id"]
+            runs = load_runs(aid)
+            for run in runs:
+                reconcile_run(entry, run, terms, now)
+            prune_runs(aid, terms)
+
+            st = st_auto.get(aid) or {}
+            next_ms = parse_iso(st.get("nextRunAt"))
+            if next_ms is None:
+                next_ms = next_occurrence(entry["schedule"], now, now)
+                st_auto[aid] = {"nextRunAt": iso_ms(next_ms)}
+                state_changed = True
+            if not entry.get("enabled", True):
+                continue
+            if now < next_ms:
+                continue
+            grace_ms = int(entry.get("missedGraceSeconds", 600)) * 1000
+            if now - next_ms > grace_ms:
+                skipped_record(entry, next_ms, now, grace_ms)
+                nxt = next_occurrence(entry["schedule"], next_ms, now)
+            else:
+                running = any(r.get("status") == "running" for r in load_runs(aid))
+                if running:
+                    nxt = next_occurrence(entry["schedule"], next_ms, now)
+                else:
+                    start_run(entry, "scheduled", next_ms, now)
+                    nxt = next_occurrence(entry["schedule"], next_ms, now)
+            st_auto[aid] = {"nextRunAt": iso_ms(nxt)}
+            state_changed = True
+        if state_changed:
+            save_state(state)
+
+
+# ---------------------------------------------------------------- read commands
+
+
+def last_run_summary(aid):
+    runs = load_runs(aid)
+    if not runs:
+        return None
+    last = max(runs, key=run_sort_key)
+    return {
+        "runId": last.get("runId"),
+        "status": last.get("status"),
+        "startedAt": last.get("startedAt"),
+        "endedAt": last.get("endedAt"),
+        "exitCode": last.get("exitCode"),
+        "error": last.get("error"),
+    }
+
+
+def cmd_check_schedule(args):
+    parse_schedule(args.expr)
+    return {"ok": True}
+
+
+def cmd_check_path(args):
+    path = validate_working_folder(args.path)
+    return {"ok": True, "path": path}
+
+
+def cmd_list(_args):
+    cfg = load_config()
+    state = load_state()
+    st_auto = state.get("automations", {})
+    items = []
+    for entry in cfg["automations"]:
+        aid = entry["id"]
+        items.append(
+            {
+                "id": aid,
+                "name": entry.get("name"),
+                "enabled": bool(entry.get("enabled", True)),
+                "scheduleText": schedule_text(entry.get("schedule")),
+                "nextRunAt": (st_auto.get(aid) or {}).get("nextRunAt"),
+                "lastRun": last_run_summary(aid),
+            }
+        )
+    return {"automations": items}
+
+
+def cmd_show(args):
+    cfg = load_config()
+    state = load_state()
+    entry = find_entry(cfg, args.id)
+    return {
+        "automation": entry,
+        "scheduleText": schedule_text(entry.get("schedule")),
+        "nextRunAt": ((state.get("automations") or {}).get(entry["id"]) or {}).get("nextRunAt"),
+        "lastRun": last_run_summary(entry["id"]),
+    }
+
+
+def cmd_runs(args):
+    cfg = load_config()
+    find_entry(cfg, args.id)
+    runs = load_runs(args.id)
+    runs.sort(key=run_sort_key, reverse=True)
+    limit = args.limit if args.limit is not None else 50
+    if limit < 1:
+        limit = 1
+    if limit > 500:
+        limit = 500
+    return {"runs": runs[:limit]}
+
+
+def cmd_log(args):
+    cfg = load_config()
+    find_entry(cfg, args.id)
+    run = None
+    for r in load_runs(args.id):
+        if r.get("runId") == args.run_id:
+            run = r
+            break
+    if run is None:
+        raise AppError(f"unknown run: {args.run_id}")
+    tail = args.tail if args.tail and args.tail > 0 else 200
+    if run.get("status") == "running" and run.get("terminal"):
+        text = hc_read(run["terminal"], tail)
+        lines = text.splitlines()
+        truncated = len(lines) > tail
+        if truncated:
+            lines = lines[-tail:]
+        return {"text": "\n".join(lines), "source": "live", "truncated": truncated}
+    text, truncated = read_log_tail(args.id, args.run_id, tail)
+    return {"text": text, "source": "saved", "truncated": truncated}
+
+
+# ---------------------------------------------------------------- write commands
+
+
+def cmd_run(args):
+    with Lock(blocking=True):
+        cfg = load_config()
+        entry = find_entry(cfg, args.id)
+        now = now_ms()
+        rec = start_run(entry, "manual", now, now)
+        return {"runId": rec["runId"], "status": rec["status"], "terminal": rec.get("terminal")}
+
+
+def cmd_cancel(args):
+    with Lock(blocking=True):
+        cfg = load_config()
+        found = None
+        for entry in cfg["automations"]:
+            for r in load_runs(entry["id"]):
+                if r.get("runId") == args.run_id:
+                    found = r
+                    break
+            if found:
+                break
+        if found is None:
+            raise AppError(f"unknown run: {args.run_id}")
+        if found.get("status") != "running":
+            raise AppError(f"run is not running (status={found.get('status')})")
+        addr = found.get("terminal")
+        if not addr:
+            raise AppError("run has no terminal address")
+        terms = hc_ls_all()
+        term = terms.get(addr)
+        if term is None:
+            raise AppError(f"terminal {addr} not found in hc ls --all")
+        if term.get("state") == "finished":
+            raise AppError("run already finished; refresh to see its result")
+        hc_kill(addr)
+        now = now_ms()
+        started = parse_iso(found.get("startedAt")) or now
+        text = hc_try_read(addr, LOG_LINES)
+        if text is not None:
+            save_log(found["automationId"], found["runId"], text)
+        found.update(
+            status="cancelled",
+            endedAt=iso_ms(now),
+            durationMs=max(0, now - started),
+            exitCode=None,
+            error="cancelled by user",
+        )
+        save_run(found)
+        return {"ok": True, "runId": found["runId"]}
+
+
+def _cmd_open_session_locked(args):
+    cfg = load_config()
+    entry = find_entry(cfg, args.id)
+    run = None
+    for r in load_runs(entry["id"]):
+        if r.get("runId") == args.run_id:
+            run = r
+            break
+    if run is None:
+        raise AppError(f"unknown run: {args.run_id}")
+    if run.get("status") == "skipped_missed":
+        raise AppError("this run was skipped and has no agent session")
+    if not SPACE_INTEGRATION:
+        raise AppError("Herdr space integration is disabled")
+    sid = ensure_agent_session(entry, run)
+    if not sid:
+        raise AppError("no agent session was recorded for this run (custom command or session not found)")
+    if run.get("agentSessionId") != sid:
+        run["agentSessionId"] = sid
+    try:
+        save_run(run)
+    except Exception:
+        pass
+    agent = run.get("agent") or entry.get("agent") or "pi"
+    kind = agent_kind(agent)
+    exe = agent if os.path.basename(str(agent)) in ("pi", "codex", "opencode") else kind
+    if kind == "pi":
+        tab_argv = [exe, "--session-id", sid]
+    elif kind == "codex":
+        tab_argv = [exe, "resume", "--include-non-interactive", sid]
+    elif kind == "opencode":
+        tab_argv = [exe, "--session", sid]
+    else:
+        raise AppError(f"opening agent sessions is not supported for agent {agent}")
+    space_id = ensure_automation_space()
+    if not space_id:
+        raise AppError("could not find or create the Automation space")
+    space_name = run_tab_name(entry, run["runId"])
+    existing = None
+    try:
+        spaces = herdr_app_ls()
+    except AppError:
+        spaces = []
+    for sp in spaces:
+        if isinstance(sp, dict) and sp.get("id") == space_id:
+            for tab in sp.get("tabs") or []:
+                if isinstance(tab, dict) and tab.get("name") == space_name:
+                    existing = tab.get("id")
+                    break
+    if existing:
+        herdr_app_do(["space.select", "--id", space_id])
+        herdr_app_do(["tab.select", "--id", existing])
+        return {"ok": True, "tab": existing, "space": space_id, "existed": True}
+    res = herdr_app_do(
+        [
+            "tab.new",
+            "--space",
+            space_id,
+            "--name",
+            space_name,
+            "--folder",
+            run.get("cwd") or entry.get("cwd") or HOME,
+            "--argv",
+            json.dumps(tab_argv),
+            "--focus",
+            "true",
+        ]
+    )
+    if not isinstance(res, dict) or res.get("error"):
+        msg = res.get("error") if isinstance(res, dict) else "herdr-app unavailable"
+        raise AppError(f"could not open agent session tab: {msg}")
+    tab_id = res.get("tab")
+    herdr_app_do(["space.select", "--id", space_id])
+    if tab_id:
+        herdr_app_do(["tab.select", "--id", tab_id])
+    return {
+        "ok": True,
+        "tab": tab_id,
+        "space": space_id,
+        "existed": False,
+        "sessionId": sid,
+    }
+
+
+def cmd_open_session(args):
+    with Lock(blocking=True):
+        return _cmd_open_session_locked(args)
+
+
+def cmd_set_enabled(args, enabled):
+    with Lock(blocking=True):
+        cfg = load_config()
+        entry = find_entry(cfg, args.id)
+        entry["enabled"] = enabled
+        entry["updatedAt"] = iso_ms(now_ms())
+        save_config(cfg)
+        return {"ok": True, "id": entry["id"], "enabled": enabled}
+
+
+def apply_entry_args(entry, args, creating=False):
+    if getattr(args, "name", None) is not None:
+        if not args.name.strip():
+            raise AppError("name must not be empty")
+        entry["name"] = args.name
+    if getattr(args, "prompt", None) is not None:
+        if not args.prompt.strip():
+            raise AppError("prompt must not be empty")
+        entry["prompt"] = args.prompt
+    if getattr(args, "schedule", None) is not None:
+        entry["schedule"] = parse_schedule(args.schedule)
+    if getattr(args, "cwd", None) is not None:
+        entry["cwd"] = normalize_cwd(args.cwd)
+    if getattr(args, "timeout", None) is not None:
+        if args.timeout < 1:
+            raise AppError("timeout must be >= 1 second")
+        entry["timeoutSeconds"] = int(args.timeout)
+    if getattr(args, "grace", None) is not None:
+        if args.grace < 0:
+            raise AppError("grace must be >= 0 seconds")
+        entry["missedGraceSeconds"] = int(args.grace)
+
+    # Agent selection: either structured fields or a custom command override.
+    has_structured_args = any(
+        getattr(args, key, None) is not None
+        for key in ("agent", "provider", "model", "thinking")
+    )
+    if getattr(args, "command", None) is not None:
+        if has_structured_args:
+            raise AppError("use either --command or --agent/--provider/--model/--thinking, not both")
+        cmd_text = args.command.strip()
+        if cmd_text in ("", "none"):
+            entry.pop("command", None)
+        else:
+            entry["command"] = parse_command_arg(args.command)
+    elif has_structured_args:
+        normalize_structured(entry, args)
+    elif creating:
+        entry.setdefault("agent", "pi")
+        entry.setdefault("provider", None)
+        entry.setdefault("model", None)
+        entry.setdefault("thinking", None)
+
+    if creating:
+        entry.setdefault("agent", "pi")
+        entry.setdefault("provider", None)
+        entry.setdefault("model", None)
+        entry.setdefault("thinking", None)
+        for key in ("name", "schedule", "prompt"):
+            if key not in entry:
+                raise AppError(f"--{key} is required")
+        entry.setdefault("cwd", HOME)
+        entry.setdefault("timeoutSeconds", 1800)
+        entry.setdefault("missedGraceSeconds", 600)
+        entry.setdefault("enabled", True)
+        if not entry.get("command"):
+            validate_agent_fields(entry)
+    else:
+        validate_agent_fields(entry)
+    entry["cwd"] = validate_working_folder(entry.get("cwd") or HOME)
+    return entry
+
+
+def cmd_create(args):
+    with Lock(blocking=True):
+        cfg = load_config()
+        state = load_state()
+        now = now_ms()
+        entry = {"id": uuid.uuid4().hex}
+        apply_entry_args(entry, args, creating=True)
+        entry["createdAt"] = iso_ms(now)
+        entry["updatedAt"] = iso_ms(now)
+        cfg["automations"].append(entry)
+        state.setdefault("automations", {})[entry["id"]] = {
+            "nextRunAt": iso_ms(next_occurrence(entry["schedule"], now, now))
+        }
+        save_config(cfg)
+        save_state(state)
+        if SPACE_INTEGRATION:
+            ensure_automation_space()
+        return {"id": entry["id"], "automation": entry}
+
+
+def cmd_edit(args):
+    with Lock(blocking=True):
+        cfg = load_config()
+        state = load_state()
+        entry = find_entry(cfg, args.id)
+        old_schedule = entry.get("schedule")
+        before = json.dumps(old_schedule, sort_keys=True)
+        apply_entry_args(entry, args)
+        entry["updatedAt"] = iso_ms(now_ms())
+        if json.dumps(entry.get("schedule"), sort_keys=True) != before:
+            now = now_ms()
+            state.setdefault("automations", {})[entry["id"]] = {
+                "nextRunAt": iso_ms(next_occurrence(entry["schedule"], now, now))
+            }
+            save_state(state)
+        save_config(cfg)
+        return {"ok": True, "id": entry["id"], "automation": entry}
+
+
+def cmd_remove(args):
+    with Lock(blocking=True):
+        cfg = load_config()
+        state = load_state()
+        entry = find_entry(cfg, args.id)
+        aid = entry["id"]
+        runs = load_runs(aid)
+        running = [r for r in runs if r.get("status") == "running"]
+        if running:
+            desc = ", ".join(f"{r['runId']} ({r.get('terminal') or 'starting'})" for r in running)
+            raise AppError(
+                f"automation has running run(s): {desc}; cancel the run or wait before removing"
+            )
+        try:
+            terms = hc_ls_all()
+        except AppError:
+            terms = None
+        if terms:
+            for r in runs:
+                addr = r.get("terminal")
+                if addr and addr in terms:
+                    hc_rm(addr)
+        cfg["automations"] = [a for a in cfg["automations"] if a.get("id") != aid]
+        (state.get("automations") or {}).pop(aid, None)
+        shutil.rmtree(os.path.join(RUNS_DIR, aid), ignore_errors=True)
+        shutil.rmtree(os.path.join(LOGS_DIR, aid), ignore_errors=True)
+        save_config(cfg)
+        save_state(state)
+        return {"ok": True, "id": aid}
+
+
+# ---------------------------------------------------------------- launchd
+
+
+def cmd_install_launchd(_args):
+    uid = os.getuid()
+    ensure_data()
+    os.makedirs(os.path.dirname(PLIST_PATH), exist_ok=True)
+    script = os.path.abspath(__file__)
+    py = "/opt/homebrew/bin/python3.12" if os.path.exists("/opt/homebrew/bin/python3.12") else sys.executable
+    plist = {
+        "Label": LAUNCHD_LABEL,
+        "ProgramArguments": [py, script, "tick"],
+        "RunAtLoad": True,
+        "StartInterval": 30,
+        "WorkingDirectory": HOME,
+        "EnvironmentVariables": {
+            "HOME": HOME,
+            "PATH": f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        },
+        "StandardOutPath": os.path.join(DATA, "launchd.log"),
+        "StandardErrorPath": os.path.join(DATA, "launchd.log"),
+    }
+    tmp = PLIST_PATH + ".tmp"
+    with open(tmp, "wb") as f:
+        plistlib.dump(plist, f)
+    os.replace(tmp, PLIST_PATH)
+    run_cmd(["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"], 15)
+    r = run_cmd(["launchctl", "bootstrap", f"gui/{uid}", PLIST_PATH], 15)
+    check = run_cmd(["launchctl", "print", f"gui/{uid}/{LAUNCHD_LABEL}"], 15)
+    if check.returncode != 0:
+        msg = (r.stderr or r.stdout or "launchctl bootstrap failed").strip()
+        raise AppError(f"could not load launch agent: {msg[:400]}")
+    return {"ok": True, "label": LAUNCHD_LABEL, "plist": PLIST_PATH}
+
+
+def cmd_uninstall_launchd(_args):
+    uid = os.getuid()
+    run_cmd(["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"], 15)
+    try:
+        os.remove(PLIST_PATH)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise AppError(f"could not remove {PLIST_PATH}: {e}")
+    return {"ok": True, "removed": PLIST_PATH}
+
+
+def cmd_tick(_args):
+    tick()
+    return None
+
+
+# ---------------------------------------------------------------- main
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="herdr-automation")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def leaf(name, fn, help_text):
+        sp = sub.add_parser(name, help=help_text)
+        sp.add_argument("--json", action="store_true", help="JSON output (always JSON)")
+        sp.set_defaults(func=fn)
+        return sp
+
+    leaf("tick", cmd_tick, "run one scheduler tick")
+    leaf("list", cmd_list, "list automations with schedule and last run")
+    sp = leaf("show", cmd_show, "show one automation")
+    sp.add_argument("id")
+    sp = leaf("runs", cmd_runs, "list run history for an automation")
+    sp.add_argument("id")
+    sp.add_argument("--limit", type=int, default=50)
+    sp = leaf("log", cmd_log, "show live or saved log for a run")
+    sp.add_argument("id")
+    sp.add_argument("run_id")
+    sp.add_argument("--tail", type=int, default=200)
+    sp = leaf("open-session", cmd_open_session, "open a run terminal in a tab in the Automation space")
+    sp.add_argument("id")
+    sp.add_argument("run_id")
+    sp = leaf("check-schedule", cmd_check_schedule, "validate a 5-field cron expression")
+    sp.add_argument("expr")
+    sp = leaf("check-path", cmd_check_path, "validate that a working folder exists and is accessible")
+    sp.add_argument("path")
+    sp = leaf("run", cmd_run, "start a manual run now")
+    sp.add_argument("id")
+    sp = leaf("cancel", cmd_cancel, "cancel a running run")
+    sp.add_argument("run_id")
+    sp = leaf("enable", lambda a: cmd_set_enabled(a, True), "enable an automation")
+    sp.add_argument("id")
+    sp = leaf("disable", lambda a: cmd_set_enabled(a, False), "disable an automation")
+    sp.add_argument("id")
+
+    def add_entry_flags(sp, creating=False):
+        sp.add_argument("--name", required=creating)
+        sp.add_argument("--schedule", required=creating, help="5-field cron (minute hour day-of-month month day-of-week), e.g. '*/30 * * * *' or '0 9 * * 1-5'")
+        sp.add_argument("--prompt", required=creating)
+        sp.add_argument("--cwd")
+        sp.add_argument("--command", help="JSON array argv; {prompt} placeholder (overrides structured agent fields)")
+        sp.add_argument("--agent", help="agent program (default pi)")
+        sp.add_argument("--provider", help="provider for pi, e.g. opencode-go (requires --model)")
+        sp.add_argument("--model", help="model id, e.g. deepseek-v4.1-flash")
+        sp.add_argument(
+            "--thinking",
+            help="thinking/effort level (pi: off..max; codex: none..ultra; not supported by opencode)",
+        )
+        sp.add_argument("--timeout", type=int, help="run timeout in seconds (default 1800)")
+        sp.add_argument("--grace", type=int, help="missed-run grace in seconds (default 600)")
+
+    sp = leaf("create", cmd_create, "create an automation")
+    add_entry_flags(sp, creating=True)
+    sp = leaf("edit", cmd_edit, "edit an automation")
+    sp.add_argument("id")
+    add_entry_flags(sp)
+    sp = leaf("remove", cmd_remove, "remove an automation (refuses while running)")
+    sp.add_argument("id")
+    leaf("install-launchd", cmd_install_launchd, "install the launchd tick agent")
+    leaf("uninstall-launchd", cmd_uninstall_launchd, "remove the launchd tick agent")
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        result = args.func(args)
+    except AppError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    if result is not None:
+        print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

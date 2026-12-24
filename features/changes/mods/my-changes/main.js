@@ -549,7 +549,12 @@ export default class Changes extends View {
       try {
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
         if (!this.current(context)) return;
-        if (top.code !== 0) { this.root = null; this.files = []; this.setLines([]); this.open = null; this.error = "Not a git repository"; return; }
+        if (top.code !== 0) {
+          this.root = null; this.files = []; this.setLines([]); this.open = null; this.error = "Not a git repository";
+          this.graph = null; this.graphSeq++;
+          this.commit = null; this.commitSeq++; this.commitDiffSeq++;
+          return;
+        }
         const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
         this.watch(root, context, cx);
         const scan = await repoStatus(root, on, request, cx, () => this.context === context);

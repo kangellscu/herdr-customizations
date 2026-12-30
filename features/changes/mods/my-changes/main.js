@@ -459,6 +459,8 @@ export default class Changes extends View {
     const options = props();
     this.graphEnabled = options?.git_graph === true;
     this.sideBySide = options?.side_by_side_diff === true;
+    this.hOffset = 0; this.hMaxOffset = 0; this.hViewWidth = 0; this.hTrackWidth = 0; this.hDrag = null;
+    this.wheel = { axis: null, accX: 0, accY: 0, at: 0 };
     this.setLines([]);
     this.input = InputState.new({ placeholder: "Commit message" });
     this.input.on("change", (_e, cx) => {
@@ -637,11 +639,55 @@ export default class Changes extends View {
     this.oldGutterChars = parsed.oldChars;
     this.newGutterChars = parsed.newChars;
     this.unifiedWidth = parsed.unifiedWidth;
+    this.splitWidth = parsed.splitWidth ?? 0;
+    this.hOffset = 0; this.hDrag = null;
+    this.wheel = { axis: null, accX: 0, accY: 0, at: 0 };
+  }
+
+  setHOffset(value, maxOffset, cx) {
+    const next = Math.max(0, Math.min(maxOffset, value));
+    if (Math.abs(next - this.hOffset) < 0.01) return;
+    this.hOffset = next;
+    if (cx) cx.notify();
+  }
+
+  handleDiffWheel(e, maxOffset, cx) {
+    const w = this.wheel || (this.wheel = { axis: null, accX: 0, accY: 0, at: 0 });
+    const now = Date.now();
+    const dx = Number(e.delta?.x) || 0, dy = Number(e.delta?.y) || 0;
+    if (e.touch_phase === "started" || now - w.at > 250) {
+      w.axis = null; w.accX = 0; w.accY = 0;
+    }
+    w.at = now;
+    if (maxOffset < 0.5) return;
+    if (e.modifiers?.shift) {
+      const shiftDx = Math.abs(dx) > 0.01 ? dx : dy;
+      if (Math.abs(shiftDx) > 0.01) {
+        w.axis = "x";
+        this.setHOffset(this.hOffset + shiftDx, maxOffset, cx);
+        cx.stop_propagation();
+      }
+      return;
+    }
+    if (!w.axis) {
+      w.accX += dx; w.accY += dy;
+      const ax = Math.abs(w.accX), ay = Math.abs(w.accY);
+      const threshold = 6;
+      if (ax < threshold && ay < threshold) return;
+      if (ax > ay * 1.2) w.axis = "x";
+      else w.axis = "y";
+    }
+    if (w.axis === "x") {
+      if (Math.abs(dx) > 0.01) this.setHOffset(this.hOffset + dx, maxOffset, cx);
+      cx.stop_propagation();
+    }
   }
 
   setTab(tab, cx) {
     if (this.tab === tab) return;
     this.tab = tab;
+    this.hOffset = 0; this.hDrag = null;
+    this.wheel = { axis: null, accX: 0, accY: 0, at: 0 };
     writePref("my-changes.tab", tab);
     if (tab === "graph" && this.root && this.context) this.reloadGraph(cx, { force: true });
     cx.notify();
@@ -794,28 +840,29 @@ export default class Changes extends View {
 
   gutter(size, chars) { return Math.ceil(chars * charWidth(size)) + 4; }
 
-  diffCell(cell, chars, t, size, lang) {
+  diffCell(cell, chars, t, size, lang, offset = 0) {
     const bg = cell?.kind === "-" ? t.ansi1 + "30" : cell?.kind === "+" ? t.ansi2 + "28" : null;
     const marker = cell?.kind === "-" ? "−" : cell?.kind === "+" ? "+" : " ";
     const code = cell ? highlight(cell.text, lang, t) : [];
-    const codeEl = h_flex().flex_1().min_w(0).overflow_hidden().items_center()
+    const codeContent = h_flex().flex_none().items_center().when(offset > 0, (e) => e.ml(-offset))
       .children(code.map((tok) => div().flex_none().whitespace_nowrap()
         .when(Boolean(tok.color), (e) => e.text_color(tok.color)).child(tok.text.replace(/ /g, "\u00a0"))));
+    const codeClip = h_flex().flex_1().min_w(0).h_full().items_center().justify_start().overflow_hidden().child(codeContent);
     return h_flex().flex_1().min_w(0).h_full().items_center().when(Boolean(bg), (e) => e.bg(bg))
       .child(div().w(this.gutter(size, chars)).flex_none().text_right().pr(4).text_color(t.dim).child(cell ? String(cell.number) : ""))
       .child(div().w(Math.ceil(charWidth(size) * 1.5)).flex_none().text_center()
         .text_color(cell?.kind === "-" ? t.ansi1 : cell?.kind === "+" ? t.ansi2 : t.dim).child(cell ? marker : ""))
-      .child(codeEl);
+      .child(codeClip);
   }
 
-  diffRow(row, t, size, lang, leftChars = this.oldGutterChars, rightChars = this.newGutterChars) {
+  diffRow(row, t, size, lang, leftChars = this.oldGutterChars, rightChars = this.newGutterChars, offset = 0) {
     const height = rowHeight(size);
     if (row.kind === "@") return div().w_full().px(12).h(height).flex_none().truncate().bg(t.raised).text_color(t.dim).child(row.text);
     if (row.kind === "") return div().w_full().px(12).h(height).flex_none().truncate().text_color(t.dim).child(row.text);
     return h_flex().w_full().h(height).flex_none().items_center()
-      .child(this.diffCell(row.left, leftChars, t, size, lang))
+      .child(this.diffCell(row.left, leftChars, t, size, lang, offset))
       .child(div().w(1).h_full().flex_none().bg(t.border))
-      .child(this.diffCell(row.right, rightChars, t, size, lang));
+      .child(this.diffCell(row.right, rightChars, t, size, lang, offset));
   }
 
   unifiedDiffRow({ kind, number, text }, t, size, chars) {
@@ -829,13 +876,80 @@ export default class Changes extends View {
       .child(div().flex_1().min_w(0).truncate().child(text));
   }
 
-  diffList(id, rows, t, size, lang, leftChars, rightChars, unifiedWidth) {
+  sideBySideMetrics(size, leftChars, rightChars, splitWidth, viewportWidth) {
+    const half = Math.max(0, (viewportWidth - 1) / 2);
+    const gutter = Math.max(this.gutter(size, leftChars), this.gutter(size, rightChars));
+    const marker = Math.ceil(charWidth(size) * 1.5);
+    const codeView = Math.max(0, half - gutter - marker);
+    const content = Math.max(1, splitWidth) * charWidth(size) + 12;
+    return { codeView, content, maxOffset: Math.max(0, content - codeView) };
+  }
+
+  sideBySideScrollbar(id, t, offset, maxOffset, metrics) {
+    const trackWidth = Math.max(0, (this.hViewWidth || 0) - 12);
+    if (maxOffset < 0.5 || trackWidth < 1) return div().absolute().left(0).right(0).bottom(0).h(10);
+    const total = Math.max(metrics.content, metrics.codeView);
+    const ratio = total > 0 ? Math.max(0.05, Math.min(1, metrics.codeView / total)) : 1;
+    const thumbWidth = Math.max(24, Math.min(trackWidth, Math.round(trackWidth * ratio)));
+    const travel = Math.max(0, trackWidth - thumbWidth);
+    const thumbLeft = travel > 0 ? Math.round((offset / maxOffset) * travel) : 0;
+    const dragging = Boolean(this.hDrag);
+    return h_flex().absolute().left(0).right(0).bottom(0).h(10).px(6).items_center()
+      .child(div().id(id + "-hscroll-track").flex_1().h(6).relative().rounded(3).bg(t.border).cursor_pointer()
+        .on_mouse_down("left", (e, cx) => {
+          const x = e.local_position?.x ?? 0;
+          if (travel > 0) this.setHOffset(((Math.max(0, Math.min(travel, x - thumbWidth / 2)) / travel) * maxOffset), maxOffset, cx);
+          cx.stop_propagation();
+        })
+        .child(div().absolute().left(thumbLeft).top(0).w(thumbWidth).h(6).rounded(3)
+          .bg(dragging ? t.accent : t.dim).cursor_grab()
+          .when(dragging, (e) => e.cursor_grabbing())
+          .hover((s) => s.bg(t.accent))
+          .on_mouse_down("left", (e, cx) => {
+            this.hDrag = {
+              startX: e.position.x,
+              startOffset: offset,
+              maxOffset,
+              travel,
+            };
+            cx.stop_propagation();
+            cx.notify();
+          })));
+  }
+
+  diffList(id, rows, t, size, lang, leftChars, rightChars, unifiedWidth, splitWidth = 0) {
+    if (this.sideBySide) {
+      const metrics = this.sideBySideMetrics(size, leftChars, rightChars, splitWidth, this.hViewWidth || 0);
+      const offset = Math.max(0, Math.min(this.hOffset || 0, metrics.maxOffset));
+      if (Math.abs(offset - this.hOffset) > 0.01) this.hOffset = offset;
+      this.hMaxOffset = metrics.maxOffset;
+      const list = v_virtual_list(id, rows.length, rowHeight(size), (i) => String(i),
+        (range) => rows.slice(range.start, range.end).map((row) =>
+          this.diffRow(row, t, size, lang, leftChars, rightChars, offset))).size_full();
+      return div().id(id + "-x").size_full().relative().overflow_hidden()
+        .on_size_change((s, cx) => {
+          if (Math.abs(this.hViewWidth - s.width) > 0.5) { this.hViewWidth = s.width; cx.notify(); }
+        })
+        .on_scroll_wheel((e, cx) => this.handleDiffWheel(e, metrics.maxOffset, cx))
+        .on_window_mouse_move((e, cx) => {
+          const drag = this.hDrag;
+          if (!drag) return;
+          const dx = e.position.x - drag.startX;
+          const next = drag.travel > 0 ? drag.startOffset + (dx / drag.travel) * drag.maxOffset : drag.startOffset;
+          this.setHOffset(next, drag.maxOffset, cx);
+        })
+        .on_window_mouse_up("left", (_e, cx) => {
+          if (!this.hDrag) return;
+          this.hDrag = null;
+          cx.notify();
+        })
+        .child(list)
+        .child(this.sideBySideScrollbar(id, t, offset, metrics.maxOffset, metrics));
+    }
     const list = v_virtual_list(id, rows.length, rowHeight(size), (i) => String(i),
-      (range) => rows.slice(range.start, range.end).map((row) => this.sideBySide
-        ? this.diffRow(row, t, size, lang, leftChars, rightChars)
-        : this.unifiedDiffRow(row, t, size, leftChars))).size_full();
+      (range) => rows.slice(range.start, range.end).map((row) =>
+        this.unifiedDiffRow(row, t, size, leftChars))).size_full();
     const viewport = div().id(id + "-x").size_full();
-    if (this.sideBySide) return viewport.overflow_hidden().child(list);
     const minWidth = Math.max(300, unifiedWidth * charWidth(size) + this.gutter(size, leftChars) + 20);
     return viewport.overflow_x_scrollbar().child(div().w_full().min_w(minWidth).h_full().child(list));
   }
@@ -849,10 +963,12 @@ export default class Changes extends View {
     }
     const rows = diffRows(lines);
     const numbers = (side) => Math.max(0, ...rows.map((row) => row[side]?.number ?? 0));
+    const longest = (side) => Math.max(0, ...rows.map((row) => row[side] ? displayColumns(row[side].text) : 0));
     return {
       rows,
       oldChars: Math.max(4, String(numbers("left")).length),
       newChars: Math.max(4, String(numbers("right")).length),
+      splitWidth: Math.max(longest("left"), longest("right")),
     };
   }
 
@@ -866,9 +982,11 @@ export default class Changes extends View {
     const state = {
       hash, subject: info.subject || "", author: info.author || "", time: info.time,
       parents: info.parents.slice(), files: [], open: null, rows: [],
-      oldGutterChars: 4, newGutterChars: 4, loading: true, diffLoading: false, error: null, note: null,
+      oldGutterChars: 4, newGutterChars: 4, unifiedWidth: 0, splitWidth: 0, loading: true, diffLoading: false, error: null, note: null,
     };
     this.commit = state;
+    this.hOffset = 0; this.hDrag = null;
+    this.wheel = { axis: null, accX: 0, accY: 0, at: 0 };
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -905,6 +1023,8 @@ export default class Changes extends View {
     state.open = path;
     state.rows = [];
     state.note = null;
+    this.hOffset = 0; this.hDrag = null;
+    this.wheel = { axis: null, accX: 0, accY: 0, at: 0 };
     this.loadCommitDiff(state, cx);
   }
 
@@ -931,6 +1051,7 @@ export default class Changes extends View {
         state.oldGutterChars = parsed.oldChars;
         state.newGutterChars = parsed.newChars;
         state.unifiedWidth = parsed.unifiedWidth;
+        state.splitWidth = parsed.splitWidth ?? 0;
         state.diffLoading = false;
         state.note = null;
       } catch (e) {
@@ -1091,7 +1212,7 @@ export default class Changes extends View {
     const diffRoot = div().flex_1().min_h(0).relative().font_family(mono).text_size(size);
     if (c.rows.length) {
       diffRoot.child(this.diffList("commit-diff", c.rows, t, size, languageFor(c.open),
-        c.oldGutterChars, c.newGutterChars, c.unifiedWidth))
+        c.oldGutterChars, c.newGutterChars, c.unifiedWidth, c.splitWidth))
         .child(Scrollbar.vertical("commit-diff").viewport_from_layout().absolute().inset_0());
     } else if (c.diffLoading) diffRoot.child(div().p(12).text_size(12).text_color(t.dim).child("Loading diff…"));
     else if (c.note) diffRoot.child(div().p(12).text_size(12).text_color(t.ansi1).child(c.note));
@@ -1217,7 +1338,7 @@ export default class Changes extends View {
       })
       .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
         .child(this.diffList("changes-diff", this.rows, t, size, lang,
-          this.oldGutterChars, this.newGutterChars, this.unifiedWidth))
+          this.oldGutterChars, this.newGutterChars, this.unifiedWidth, this.splitWidth))
         .child(Scrollbar.vertical("changes-diff").viewport_from_layout().absolute().inset_0())
         .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child("Select a file to view its changes"))))
       .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
